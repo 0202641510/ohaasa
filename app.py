@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 import ssl
+import time
 import urllib.parse
 import urllib.request
 import pandas as pd
@@ -107,19 +108,8 @@ ZODIAC_INFO = {
 
 CODE_TO_KOR = {v["code"]: k for k, v in ZODIAC_INFO.items()}
 
-# 오하아사 전용 관용구 및 행운 아이템 사전
-OHAASA_GLOSSARY = {
-    "ツキあり": "행운이 따릅니다",
-    "ツキがある": "운이 따릅니다",
-    "グンとＵＰ": "크게 상승",
-    "グンとUP": "크게 상승",
-    "ＵＰ": "상승",
-    "ＮＧ": "금물",
-    "NG": "금물",
-    "ＧＯＯＤ": "좋아요",
-    "GOOD": "좋아요",
-    "ＯＫ": "괜찮아요",
-    "OK": "괜찮아요",
+# 단일 행운 아이템 전용 사전 (전체 일치 시에만 사용)
+ITEM_DICTIONARY = {
     "のどあめ": "목캔디",
     "ペンケース": "필통",
     "水色": "하늘색",
@@ -230,8 +220,13 @@ def load_sign_history(sign: str) -> pd.DataFrame:
   return df
 
 
+def contains_japanese(text: str) -> bool:
+  """번역 후에도 히라가나/가타카나가 남아있는지 확인합니다."""
+  return bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF]", text))
+
+
 def clean_korean_tone(text: str) -> str:
-  """기계 번역 직역투와 어색한 어미를 부드러운 한국어 운세 말투로 보정합니다."""
+  """번역 완료된 한국어 문장의 어미를 자연스럽게 보정합니다."""
   replacements = [
       ("해 네", "하세요"),
       ("줘 네", "주세요"),
@@ -250,42 +245,79 @@ def clean_korean_tone(text: str) -> str:
   ]
   for old, new in replacements:
     text = text.replace(old, new)
+  return re.sub(r"\s+", " ", text).strip()
 
-  text = text.strip()
-  # 문장 끝에 마침표/느낌표가 없으면 마침표 추가 (단어형 행운 아이템 제외용은 별도 처리)
-  if len(text) > 8 and text[-1] not in [".", "!", "?", "♥", "요", "다"]:
-    text += "."
-  return text
+
+def translate_with_google(text: str) -> str:
+  encoded = urllib.parse.quote(text)
+  url = (
+      "https://translate.googleapis.com/translate_a/single"
+      f"?client=gtx&sl=ja&tl=ko&dt=t&q={encoded}"
+  )
+  req = urllib.request.Request(
+      url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]}
+  )
+  with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as res:
+    body = res.read().decode("utf-8")
+    result = json.loads(body)
+    return "".join([part[0] for part in result[0] if part[0]])
+
+
+def translate_with_mymemory(text: str) -> str:
+  """구글 번역이 클라우드 IP에서 차단될 때 사용하는 무료 백업 번역 API"""
+  encoded = urllib.parse.quote(text)
+  url = f"https://api.mymemory.translated.net/get?q={encoded}&langpair=ja|ko"
+  req = urllib.request.Request(
+      url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]}
+  )
+  with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as res:
+    body = res.read().decode("utf-8")
+    result = json.loads(body)
+    return result.get("responseData", {}).get("translatedText", "")
 
 
 def translate_jp_to_ko(text: str, is_item: bool = False) -> str:
   if not text:
     return ""
 
-  # 1. 사전 치환 먼저 적용
-  processed = text.strip()
-  for jp_term, ko_term in OHAASA_GLOSSARY.items():
-    processed = processed.replace(jp_term, ko_term)
+  clean_src = text.strip()
 
-  # 사전에 있는 단일 단어(예: "남색", "목캔디")로 완전히 치환된 경우 바로 반환
-  if is_item and processed in OHAASA_GLOSSARY.values():
-    return processed
+  # 1. 행운 아이템이 사전에 정확히 일치하면 즉시 반환
+  if is_item and clean_src in ITEM_DICTIONARY:
+    return ITEM_DICTIONARY[clean_src]
 
+  # 전각 알파벳(ＵＰ, ＮＧ 등)을 반각으로 정규화해 번역 정확도 향상
+  normalized = (
+      clean_src.replace("ＵＰ", "UP")
+      .replace("ＮＧ", "NG")
+      .replace("ＧＯＯＤ", "GOOD")
+      .replace("ＯＫ", "OK")
+  )
+
+  translated = ""
+
+  # 2. 1차 시도: Google Translate
   try:
-    encoded = urllib.parse.quote(processed)
-    base_tr = "https://translate.googleapis.com/translate_a/single"
-    url = f"{base_tr}?client=gtx&sl=ja&tl=ko&dt=t&q={encoded}"
-    ua = BROWSER_HEADERS["User-Agent"]
-    req = urllib.request.Request(url, headers={"User-Agent": ua})
-    with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as res:
-      body = res.read().decode("utf-8")
-      result = json.loads(body)
-      translated = "".join([part[0] for part in result[0] if part[0]])
-      if is_item:
-        return translated.strip()
-      return clean_korean_tone(translated)
+    translated = translate_with_google(normalized)
   except Exception:
-    return processed
+    translated = ""
+
+  # 3. 2차 폴백: 실패했거나 일본어가 그대로 남아있으면 MyMemory API 호출
+  if not translated or contains_japanese(translated):
+    try:
+      backup = translate_with_mymemory(normalized)
+      if backup and not contains_japanese(backup):
+        translated = backup
+    except Exception:
+      pass
+
+  if not translated:
+    return clean_src
+
+  if is_item:
+    return translated.strip()
+
+  return clean_korean_tone(translated)
 
 
 def parse_ohaasa_json_exact(data) -> tuple:
@@ -310,13 +342,12 @@ def parse_ohaasa_json_exact(data) -> tuple:
     rank = int(item.get("ranking_no", 0))
     raw_text = item.get("horoscope_text", "")
 
-    # 탭(\t)으로 나뉜 구절들을 각각 독립적으로 번역하여 문맥 엉킴 방지
     parts = [p.strip() for p in raw_text.split("\t") if p.strip()]
     if len(parts) >= 2:
-      translated_lines = [
-          translate_jp_to_ko(p, is_item=False) for p in parts[:-1]
-      ]
-      desc_ko = " ".join(translated_lines)
+      # 구절들을 줄바꿈(\n)으로 합쳐 별자리당 1회만 호출 (속도 향상 + 차단 방지)
+      combined_jp = "\n".join(parts[:-1])
+      desc_raw = translate_jp_to_ko(combined_jp, is_item=False)
+      desc_ko = desc_raw.replace("\n", " ")
       lucky_ko = translate_jp_to_ko(parts[-1], is_item=True)
     elif len(parts) == 1:
       desc_ko = translate_jp_to_ko(parts[0], is_item=False)
@@ -324,6 +355,9 @@ def parse_ohaasa_json_exact(data) -> tuple:
     else:
       desc_ko = ""
       lucky_ko = "정보 없음"
+
+    # 번역 API 연속 호출 차단 방지를 위한 짧은 간격
+    time.sleep(0.15)
 
     records.append({
         "sign": kor_sign,
@@ -463,7 +497,7 @@ with st.sidebar:
   if st.button(
       "🔄 오늘의 오하아사 최신 데이터 수집", use_container_width=True
   ):
-    with st.spinner("오하아사 데이터를 가져와 자연스럽게 번역 중입니다..."):
+    with st.spinner("오하아사 데이터를 가져와 번역 중입니다..."):
       if fetch_and_save_ohaasa():
         st.success("수집 및 DB 저장 완료!")
         st.rerun()
