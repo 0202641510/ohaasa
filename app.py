@@ -3,7 +3,6 @@ import json
 import re
 import sqlite3
 import ssl
-import time
 import urllib.parse
 import urllib.request
 from deep_translator import GoogleTranslator
@@ -242,34 +241,43 @@ def clean_korean_tone(text: str) -> str:
   return re.sub(r"\s+", " ", text).strip()
 
 
-def translate_jp_to_ko(text: str, is_item: bool = False) -> str:
-  if not text:
-    return ""
-
-  clean_src = text.strip()
-
-  if is_item and clean_src in ITEM_DICTIONARY:
-    return ITEM_DICTIONARY[clean_src]
-
-  normalized = (
-      clean_src.replace("ＵＰ", "UP")
+def normalize_jp(text: str) -> str:
+  return (
+      text.strip()
+      .replace("ＵＰ", "UP")
       .replace("ＮＧ", "NG")
       .replace("ＧＯＯＤ", "GOOD")
       .replace("ＯＫ", "OK")
       .replace("♥", " ")
   )
 
-  try:
-    translator = GoogleTranslator(source="ja", target="ko")
-    translated = translator.translate(normalized)
-    if translated:
-      if is_item:
-        return translated.strip()
-      return clean_korean_tone(translated)
-  except Exception as e:
-    st.warning(f"번역 지연 발생 ({clean_src[:10]}...): {e}")
 
-  return clean_src
+def batch_translate_jp_to_ko(texts: list) -> list:
+  """모든 문장을 리스트로 받아 단 1회의 배치 요청으로 번역합니다."""
+  if not texts:
+    return []
+
+  translator = GoogleTranslator(source="ja", target="ko")
+
+  # 1순위: 공식 translate_batch 호출 (단 1회 네트워크 요청)
+  try:
+    results = translator.translate_batch(texts)
+    if results and len(results) == len(texts):
+      return [r if r else orig for r, orig in zip(results, texts)]
+  except Exception:
+    pass
+
+  # 2순위 폴백: 구분자(" ||| ")로 모든 문장을 1개 문자열로 합쳐 1회만 번역
+  try:
+    joined = " ||| ".join(texts)
+    translated_all = translator.translate(joined)
+    split_res = [s.strip() for s in translated_all.split("|||")]
+    if len(split_res) == len(texts):
+      return split_res
+  except Exception as e:
+    st.warning(f"일시적인 번역 서버 제한이 감지되었습니다: {e}")
+
+  return texts
 
 
 def parse_ohaasa_json_exact(data) -> tuple:
@@ -283,7 +291,10 @@ def parse_ohaasa_json_exact(data) -> tuple:
   else:
     target_date = datetime.now().strftime("%Y-%m-%d")
 
-  records = []
+  parsed_items = []
+  texts_to_translate = []
+
+  # 1단계: 12별자리 원문을 먼저 모두 모아서 번역 대상 리스트 구성
   for item in details:
     raw_code = item.get("horoscope_st") or item.get("horoscope_cd") or ""
     code = str(raw_code).strip().zfill(2)
@@ -293,25 +304,55 @@ def parse_ohaasa_json_exact(data) -> tuple:
 
     rank = int(item.get("ranking_no", 0))
     raw_text = item.get("horoscope_text", "")
-
     parts = [p.strip() for p in raw_text.split("\t") if p.strip()]
+
     if len(parts) >= 2:
-      # 줄바꿈(\n) 대신 마침표로 연결하여 한 문장처럼 깔끔하게 번역
-      combined_jp = "。".join(parts[:-1]) + "。"
-      desc_ko = translate_jp_to_ko(combined_jp, is_item=False)
-      lucky_ko = translate_jp_to_ko(parts[-1], is_item=True)
+      desc_jp = normalize_jp("。".join(parts[:-1]) + "。")
+      lucky_jp = normalize_jp(parts[-1])
     elif len(parts) == 1:
-      desc_ko = translate_jp_to_ko(parts[0], is_item=False)
-      lucky_ko = "정보 없음"
+      desc_jp = normalize_jp(parts[0])
+      lucky_jp = ""
     else:
-      desc_ko = ""
-      lucky_ko = "정보 없음"
+      desc_jp = ""
+      lucky_jp = ""
 
-    time.sleep(0.2)
+    desc_idx = len(texts_to_translate)
+    texts_to_translate.append(desc_jp)
 
-    records.append({
+    # 사전에 있는 아이템은 API 요청 목록에서 제외해 호출량 절감
+    lucky_idx = None
+    preset_lucky = ""
+    if not lucky_jp:
+      preset_lucky = "정보 없음"
+    elif lucky_jp in ITEM_DICTIONARY:
+      preset_lucky = ITEM_DICTIONARY[lucky_jp]
+    else:
+      lucky_idx = len(texts_to_translate)
+      texts_to_translate.append(lucky_jp)
+
+    parsed_items.append({
         "sign": kor_sign,
         "rank": rank,
+        "desc_idx": desc_idx,
+        "lucky_idx": lucky_idx,
+        "preset_lucky": preset_lucky,
+    })
+
+  # 2단계: 모은 문장 전체를 단 1회 배치 번역 실행
+  translated_list = batch_translate_jp_to_ko(texts_to_translate)
+
+  # 3단계: 번역 결과를 각 별자리에 매핑
+  records = []
+  for p in parsed_items:
+    desc_ko = clean_korean_tone(translated_list[p["desc_idx"]])
+    if p["lucky_idx"] is not None:
+      lucky_ko = translated_list[p["lucky_idx"]].strip()
+    else:
+      lucky_ko = p["preset_lucky"]
+
+    records.append({
+        "sign": p["sign"],
+        "rank": p["rank"],
         "description": desc_ko,
         "lucky_item": lucky_ko,
     })
@@ -447,7 +488,7 @@ with st.sidebar:
   if st.button(
       "🔄 오늘의 오하아사 최신 데이터 수집", use_container_width=True
   ):
-    with st.spinner("오하아사 데이터를 가져와 번역 중입니다..."):
+    with st.spinner("오하아사 데이터를 가져와 일괄 번역 중입니다..."):
       if fetch_and_save_ohaasa():
         st.success("수집 및 DB 저장 완료!")
         st.rerun()
