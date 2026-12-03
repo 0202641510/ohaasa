@@ -6,6 +6,7 @@ import ssl
 import time
 import urllib.parse
 import urllib.request
+from deep_translator import GoogleTranslator
 import pandas as pd
 import streamlit as st
 
@@ -108,7 +109,6 @@ ZODIAC_INFO = {
 
 CODE_TO_KOR = {v["code"]: k for k, v in ZODIAC_INFO.items()}
 
-# 단일 행운 아이템 전용 사전 (전체 일치 시에만 사용)
 ITEM_DICTIONARY = {
     "のどあめ": "목캔디",
     "ペンケース": "필통",
@@ -220,13 +220,7 @@ def load_sign_history(sign: str) -> pd.DataFrame:
   return df
 
 
-def contains_japanese(text: str) -> bool:
-  """번역 후에도 히라가나/가타카나가 남아있는지 확인합니다."""
-  return bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF]", text))
-
-
 def clean_korean_tone(text: str) -> str:
-  """번역 완료된 한국어 문장의 어미를 자연스럽게 보정합니다."""
   replacements = [
       ("해 네", "하세요"),
       ("줘 네", "주세요"),
@@ -248,76 +242,34 @@ def clean_korean_tone(text: str) -> str:
   return re.sub(r"\s+", " ", text).strip()
 
 
-def translate_with_google(text: str) -> str:
-  encoded = urllib.parse.quote(text)
-  url = (
-      "https://translate.googleapis.com/translate_a/single"
-      f"?client=gtx&sl=ja&tl=ko&dt=t&q={encoded}"
-  )
-  req = urllib.request.Request(
-      url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]}
-  )
-  with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as res:
-    body = res.read().decode("utf-8")
-    result = json.loads(body)
-    return "".join([part[0] for part in result[0] if part[0]])
-
-
-def translate_with_mymemory(text: str) -> str:
-  """구글 번역이 클라우드 IP에서 차단될 때 사용하는 무료 백업 번역 API"""
-  encoded = urllib.parse.quote(text)
-  url = f"https://api.mymemory.translated.net/get?q={encoded}&langpair=ja|ko"
-  req = urllib.request.Request(
-      url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]}
-  )
-  with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as res:
-    body = res.read().decode("utf-8")
-    result = json.loads(body)
-    return result.get("responseData", {}).get("translatedText", "")
-
-
 def translate_jp_to_ko(text: str, is_item: bool = False) -> str:
   if not text:
     return ""
 
   clean_src = text.strip()
 
-  # 1. 행운 아이템이 사전에 정확히 일치하면 즉시 반환
   if is_item and clean_src in ITEM_DICTIONARY:
     return ITEM_DICTIONARY[clean_src]
 
-  # 전각 알파벳(ＵＰ, ＮＧ 등)을 반각으로 정규화해 번역 정확도 향상
   normalized = (
       clean_src.replace("ＵＰ", "UP")
       .replace("ＮＧ", "NG")
       .replace("ＧＯＯＤ", "GOOD")
       .replace("ＯＫ", "OK")
+      .replace("♥", " ")
   )
 
-  translated = ""
-
-  # 2. 1차 시도: Google Translate
   try:
-    translated = translate_with_google(normalized)
-  except Exception:
-    translated = ""
+    translator = GoogleTranslator(source="ja", target="ko")
+    translated = translator.translate(normalized)
+    if translated:
+      if is_item:
+        return translated.strip()
+      return clean_korean_tone(translated)
+  except Exception as e:
+    st.warning(f"번역 지연 발생 ({clean_src[:10]}...): {e}")
 
-  # 3. 2차 폴백: 실패했거나 일본어가 그대로 남아있으면 MyMemory API 호출
-  if not translated or contains_japanese(translated):
-    try:
-      backup = translate_with_mymemory(normalized)
-      if backup and not contains_japanese(backup):
-        translated = backup
-    except Exception:
-      pass
-
-  if not translated:
-    return clean_src
-
-  if is_item:
-    return translated.strip()
-
-  return clean_korean_tone(translated)
+  return clean_src
 
 
 def parse_ohaasa_json_exact(data) -> tuple:
@@ -344,10 +296,9 @@ def parse_ohaasa_json_exact(data) -> tuple:
 
     parts = [p.strip() for p in raw_text.split("\t") if p.strip()]
     if len(parts) >= 2:
-      # 구절들을 줄바꿈(\n)으로 합쳐 별자리당 1회만 호출 (속도 향상 + 차단 방지)
-      combined_jp = "\n".join(parts[:-1])
-      desc_raw = translate_jp_to_ko(combined_jp, is_item=False)
-      desc_ko = desc_raw.replace("\n", " ")
+      # 줄바꿈(\n) 대신 마침표로 연결하여 한 문장처럼 깔끔하게 번역
+      combined_jp = "。".join(parts[:-1]) + "。"
+      desc_ko = translate_jp_to_ko(combined_jp, is_item=False)
       lucky_ko = translate_jp_to_ko(parts[-1], is_item=True)
     elif len(parts) == 1:
       desc_ko = translate_jp_to_ko(parts[0], is_item=False)
@@ -356,8 +307,7 @@ def parse_ohaasa_json_exact(data) -> tuple:
       desc_ko = ""
       lucky_ko = "정보 없음"
 
-    # 번역 API 연속 호출 차단 방지를 위한 짧은 간격
-    time.sleep(0.15)
+    time.sleep(0.2)
 
     records.append({
         "sign": kor_sign,
